@@ -9,7 +9,6 @@ import math
 import shutil
 import threading
 import pyperclip
-import pygetwindow as gw
 import ctypes
 import winreg
 
@@ -20,7 +19,7 @@ except Exception:
 
 from PySide6.QtGui import (QIcon, QAction, QCloseEvent, QPixmap, QMouseEvent, 
                            QDrag, QDropEvent, QMovie, QPainter, QPainterPath, QColor, QPen)
-from PySide6.QtCore import QSize, Qt, QPoint, QMimeData, QTimer, QRectF
+from PySide6.QtCore import QSize, Qt, QPoint, QMimeData, QTimer, QRectF, Signal, Slot, QMetaObject
 from PySide6.QtWidgets import (QApplication, QMainWindow, QPushButton, QWidget, 
                                QGridLayout, QStackedWidget, QInputDialog, QMenu, 
                                QFileDialog, QHBoxLayout, QVBoxLayout, QMessageBox, QLabel, QSystemTrayIcon, QSlider)
@@ -34,6 +33,20 @@ except ImportError:
 
 # 예전 이름(MyStreamDeck/MyCustomStreamDeck)으로 등록된 자동 시작 값 이름
 LEGACY_APP_NAMES = ("MyCustomStreamDeck", "MyStreamDeck")
+
+
+def resource_path(relative_path):
+    """읽기 전용 번들 리소스(icon.png, icon.ico, deck_display.gif 등)의 절대 경로를 반환.
+
+    PyInstaller로 빌드된 실행 파일(frozen)에서는 sys._MEIPASS(임시 번들 폴더)를,
+    스크립트로 실행할 때는 main.py가 있는 폴더를 기준으로 찾습니다.
+    settings.json, icons/ 등 사용자 쓰기 경로에는 사용하지 않습니다.
+    """
+    if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
+        base_path = sys._MEIPASS
+    else:
+        base_path = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base_path, relative_path)
 
 
 def set_autostart(enable=True):
@@ -110,11 +123,13 @@ class DisplayLabel(QLabel):
                 self.setText("")
             self.update()
         else:
-            if os.path.exists("deck_display.gif"):
+            deck_gif_path = resource_path("deck_display.gif")
+            icon_png_path = resource_path("icon.png")
+            if os.path.exists(deck_gif_path):
                 if self.movie:
                     self.movie.stop()
                     self.movie.frameChanged.disconnect()
-                self.movie = QMovie("deck_display.gif")
+                self.movie = QMovie(deck_gif_path)
                 
                 def update_gif_frame():
                     try:
@@ -131,8 +146,8 @@ class DisplayLabel(QLabel):
                 self.movie.frameChanged.connect(update_gif_frame)
                 self.movie.start()
                 self.setText("")
-            elif os.path.exists("icon.png"):
-                pixmap = QPixmap("icon.png")
+            elif os.path.exists(icon_png_path):
+                pixmap = QPixmap(icon_png_path)
                 if not pixmap.isNull():
                     self.current_pixmap = pixmap.scaled(
                         self.size(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation
@@ -217,6 +232,7 @@ class CustomButton(QPushButton):
         self.btn_path = self.settings.get(f"{button_id}_path", default_path)
         self.btn_icon = self.settings.get(f"{button_id}_icon", "")
         self.btn_hotkey = self.settings.get(f"{button_id}_hotkey", "")
+        self._hotkey_handle = None
 
         self.setAttribute(Qt.WA_Hover, True)
         self.setMouseTracking(True)
@@ -241,11 +257,19 @@ class CustomButton(QPushButton):
             pass
 
     def register_hotkey(self):
+        self.unregister_hotkey()
         if keyboard and self.btn_hotkey:
+            self._hotkey_handle = self.main_app.register_button_hotkey(
+                self.btn_hotkey, self.main_app.trigger_button_hotkey_for(self.button_id)
+            )
+
+    def unregister_hotkey(self):
+        if self._hotkey_handle is not None:
             try:
-                keyboard.add_hotkey(self.btn_hotkey, self.run_program)
-            except Exception as e:
-                print(f"단축키 등록 실패 ({self.btn_hotkey}): {e}")
+                self.main_app.unregister_button_hotkey(handle=self._hotkey_handle)
+            except Exception:
+                pass
+            self._hotkey_handle = None
 
     def update_button_size(self):
         mode = self.main_app.layout_modes[self.main_app.current_mode_idx]
@@ -558,13 +582,6 @@ class CustomButton(QPushButton):
             self.main_app.update_delete_ui()
             return
 
-        if self.btn_hotkey:
-            try:
-                keys = [k.strip() for k in self.btn_hotkey.split('+')]
-                pyautogui.hotkey(*keys)
-            except Exception as e:
-                print(f"버튼 단축키 실행 오류: {e}")
-
         if not self.btn_path:
             return
             
@@ -822,11 +839,7 @@ class CustomButton(QPushButton):
         reply = self.main_app.show_glass_message("단축키 초기화", f"현재 설정된 단축키 [{self.btn_hotkey}]를 초기화하시겠습니까?", is_question=True)
 
         if reply == QMessageBox.Yes:
-            try:
-                if keyboard:
-                    keyboard.remove_hotkey(self.btn_hotkey)
-            except Exception:
-                pass
+            self.unregister_hotkey()
 
             self.btn_hotkey = ""
             self.settings.pop(f"{self.button_id}_hotkey", None)
@@ -958,12 +971,17 @@ class CustomButton(QPushButton):
 
 
 class TapviroApp(QMainWindow):
+    # 전역 단축키 콜백(keyboard 라이브러리의 백그라운드 스레드)에서
+    # Qt 메인 스레드로 버튼 실행을 넘기기 위한 시그널 (QueuedConnection으로 전달됨)
+    button_hotkey_triggered = Signal(str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Tapviro")
         self.setMinimumSize(320, 320) 
-        if os.path.exists("icon.png"):
-            self.setWindowIcon(QIcon("icon.png"))
+        icon_png_path = resource_path("icon.png")
+        if os.path.exists(icon_png_path):
+            self.setWindowIcon(QIcon(icon_png_path))
         
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -988,6 +1006,9 @@ class TapviroApp(QMainWindow):
         self.selected_for_deletion = []
         self.delete_execute_buttons = []
         self.is_pinned = False  
+        # 현재 등록된 버튼 전역 단축키 핸들 목록: [(handle, hotkey), ...]
+        self._button_hotkeys = []
+        self.button_hotkey_triggered.connect(self.on_button_hotkey_triggered)
 
         self.layout_modes = [
             (3, 2),  # 0: 3x2
@@ -1108,7 +1129,7 @@ class TapviroApp(QMainWindow):
         self.refresh_pages()
         
         self.tray_icon = QSystemTrayIcon(self)
-        self.tray_icon.setIcon(QIcon("icon.png"))
+        self.tray_icon.setIcon(QIcon(resource_path("icon.png")))
         
         tray_menu = QMenu(self)
         show_action = QAction("Tapviro 열기", self)
@@ -1135,6 +1156,66 @@ class TapviroApp(QMainWindow):
         if keyboard:
             try:
                 keyboard.add_hotkey('ctrl+shift+space', self.toggle_window_visibility_global)
+            except Exception:
+                pass
+
+    # ---------- 버튼 전역 단축키 관리 (중복 등록 방지 + 메인 스레드 실행) ----------
+    def trigger_button_hotkey_for(self, button_id):
+        """keyboard 라이브러리 콜백(백그라운드 스레드)에서 시그널만 방출한다.
+        실제 run_program()은 on_button_hotkey_triggered 슬롯에서 Qt 메인 스레드로 실행된다."""
+        return lambda: self.button_hotkey_triggered.emit(button_id)
+
+    @Slot(str)
+    def on_button_hotkey_triggered(self, button_id):
+        for btn in list(self.dynamic_button_widgets):
+            try:
+                if btn.button_id == button_id:
+                    btn.run_program()
+                    return
+            except RuntimeError:
+                # 이미 삭제된 위젯은 건너뛴다
+                continue
+
+    def register_button_hotkey(self, hotkey, callback):
+        if not keyboard or not hotkey:
+            return None
+        # 같은 조합이 이미 등록되어 있으면 먼저 해제해 중복 등록을 막는다
+        self.unregister_button_hotkey(hotkey=hotkey)
+        try:
+            handle = keyboard.add_hotkey(hotkey, callback)
+        except Exception as e:
+            print(f"단축키 등록 실패 ({hotkey}): {e}")
+            return None
+        self._button_hotkeys.append((handle, hotkey))
+        return handle
+
+    def unregister_button_hotkey(self, handle=None, hotkey=None):
+        if not self._button_hotkeys:
+            return
+        remaining = []
+        for registered_handle, registered_hotkey in self._button_hotkeys:
+            match_handle = handle is not None and registered_handle == handle
+            match_hotkey = hotkey is not None and registered_hotkey == hotkey
+            if match_handle or match_hotkey:
+                self._remove_hotkey_handle(registered_handle, registered_hotkey)
+            else:
+                remaining.append((registered_handle, registered_hotkey))
+        self._button_hotkeys[:] = remaining
+
+    def clear_button_hotkeys(self):
+        for registered_handle, registered_hotkey in list(self._button_hotkeys):
+            self._remove_hotkey_handle(registered_handle, registered_hotkey)
+        self._button_hotkeys.clear()
+
+    @staticmethod
+    def _remove_hotkey_handle(handle, hotkey):
+        if not keyboard:
+            return
+        try:
+            keyboard.remove_hotkey(handle)
+        except Exception:
+            try:
+                keyboard.remove_hotkey(hotkey)
             except Exception:
                 pass
 
@@ -1181,8 +1262,9 @@ class TapviroApp(QMainWindow):
         msg_box.setWindowTitle(title)
         msg_box.setText(text)
         
-        if os.path.exists("icon.png"):
-            pixmap = QPixmap("icon.png").scaled(36, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        icon_png_path = resource_path("icon.png")
+        if os.path.exists(icon_png_path):
+            pixmap = QPixmap(icon_png_path).scaled(36, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             msg_box.setIconPixmap(pixmap)
 
         if is_question:
@@ -1305,14 +1387,15 @@ class TapviroApp(QMainWindow):
         self.setWindowOpacity(opacity)
 
     def toggle_window_visibility_global(self):
-        from PySide6.QtCore import QMetaObject
         QMetaObject.invokeMethod(self, "toggle_visibility_slot", Qt.QueuedConnection)
 
+    @Slot()
     def toggle_visibility_slot(self):
         if self.isVisible():
             self.hide()
         else:
             self.show()
+            self.raise_()
             self.activateWindow()
 
     def mousePressEvent(self, event: QMouseEvent):
@@ -1340,27 +1423,32 @@ class TapviroApp(QMainWindow):
     def toggle_pin(self):
         self.is_pinned = not self.is_pinned
         current_pos = self.pos()
-        
+        HWND_TOPMOST = -1
+        HWND_NOTOPMOST = -2
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+
         if self.is_pinned:
-            self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
-            self.setAttribute(Qt.WA_TranslucentBackground, True)
-            self.show()
-            self.move(current_pos)
-            try:
-                hwnd = int(self.winId())
-                ctypes.windll.user32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010)
-            except Exception:
-                pass
+            self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window | Qt.WindowStaysOnTopHint)
         else:
             self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
-            self.setAttribute(Qt.WA_TranslucentBackground, True)
-            self.show()
-            self.move(current_pos)
-            try:
-                hwnd = int(self.winId())
-                ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0040)
-            except Exception:
-                pass
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.show()
+        self.move(current_pos)
+        try:
+            hwnd = int(self.winId())
+            set_window_pos = ctypes.windll.user32.SetWindowPos
+            set_window_pos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+            set_window_pos.restype = ctypes.c_bool
+            set_window_pos(
+                hwnd,
+                HWND_TOPMOST if self.is_pinned else HWND_NOTOPMOST,
+                0, 0, 0, 0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            )
+        except Exception:
+            pass
                 
         self.refresh_pages()
 
@@ -1544,6 +1632,8 @@ class TapviroApp(QMainWindow):
         self.save_settings()
 
     def refresh_pages(self):
+        # 새 CustomButton을 만들기 전에 기존 버튼 전역 단축키를 모두 해제해 중복 등록을 막는다
+        self.clear_button_hotkeys()
         while self.stacked_widget.count() > 0:
             widget = self.stacked_widget.widget(0)
             self.stacked_widget.removeWidget(widget)

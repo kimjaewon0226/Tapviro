@@ -18,9 +18,5 @@ PyAutoGUI==0.9.54
 # 텍스트 매크로의 클립보드 복사
 pyperclip==1.11.0
 
-# main.py 상단에서 import pygetwindow as gw (현재 코드에서 사용되지 않지만 import문이 있어 설치 필요)
-# -> import문을 지우면 이 줄은 없어도 됩니다(PyAutoGUI가 Windows에서 자동으로 함께 설치).
-pygetwindow==0.0.9
-
 # 전역 단축키 등록/녹화 (선택 기능이지만 없으면 단축키 기능이 비활성화됩니다)
 keyboard==0.13.5
